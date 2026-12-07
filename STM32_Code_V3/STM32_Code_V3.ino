@@ -21,6 +21,23 @@
 // modified version from 2026-03-28 : Fixed setStepFrequency, startStepping. Canceling homeing if CMD_CLEAR ALARM appear
 // modified version from 2026-04-12 Master code: removed text commands for SimHub. (Sketch uses 31348 bytes (47%) of program storage space)
 // Slave: Sketch uses 34500 bytes (52%) of program storage space.
+// modified version from 2026-12-07 review fixes:
+//   [1] SFU1610 branch: homing pull-off increased to STEPS/2 = 500 steps 
+//       (5 mm) — pull-off MUST equal SAFE_DIST so the
+//       reference point (MAX_POS) matches the physical switch position exactly.
+//   [2] Synchronized parking: slave PARKING/UNPARKING now use the per-axis slow speed
+//       (iSlowPulseDelay). Master measures live slave positions before CMD_PARK and
+//       sends proportional per-axis CMD_SET_SLOW_SPEED, so all legs reach MIN_POS
+//       simultaneously -> no platform skew / no stalled drivers on a rigid mount.
+//   [3] Pulse integrity: an aborted half-pulse (STEP left HIGH when stopping or
+//       changing direction) was emitted to the drive but never counted -> position
+//       drift vs the servo encoder. All forced STEP-low paths now count the pending
+//       pulse in the direction it was emitted. Also setStepFrequency() skips
+//       redundant ARR reloads.
+//   [4] Robustness: limit switch debounce (~20 ms); homing pull-off retries (x3) with
+//       ALARM if the switch stays active; 20 s hard timeout on every blocking wait
+//       loop (previously a missed pulse = infinite loop); CMD_SET_SLOW_SPEED clamps
+//       its argument (div-by-zero protection).
 
 //!!!!!!!!!!!!!!!!!!!!!!!!!!!! WARNING !!!!!!!!!!!!!!!!!!!!!!!!!!!!
 // NOTE: MAKE SURE TO EDIT LINES FOR BALLSCREW LENGTH CONFIGURATION!
@@ -97,10 +114,10 @@ const T& clamp(const T& x, const T& a, const T& b) {
 #ifndef I2CMASTER
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Uncomment a single line with desired Address to flash SLAVE device
-#define SLAVE_ADDR SLAVE_ADDR_FL
+//#define SLAVE_ADDR SLAVE_ADDR_FL
 //#define SLAVE_ADDR SLAVE_ADDR_RL
 //#define SLAVE_ADDR SLAVE_ADDR_RR
-//#define SLAVE_ADDR SLAVE_ADDR_FR
+#define SLAVE_ADDR SLAVE_ADDR_FR
 #endif
 
 #define SERIAL_BAUD_RATE 115200
@@ -109,7 +126,7 @@ const T& clamp(const T& x, const T& a, const T& b) {
 #define SERIAL_TX_BUFFER_SIZE 512
 #define SERIAL_RX_BUFFER_SIZE 512
 
-#define LED_PIN PC13 //PB2  // PC13  // * Check your board. Some have PB2 or another (label near LED).
+#define LED_PIN PC13  //PB2  // PC13  // * Check your board. Some have PB2 or another (label near LED).
 
 enum MODE : uint8_t { UNKNOWN,
                       CONNECTED,
@@ -204,6 +221,12 @@ const int RAW_DATA_LEN = sizeof(PCCMD);
 
 #define ALARM_PIN PA4
 #define SIGNAL_PIN PA5
+
+// Synchronized parking: base speed (mm/s) for the leg with the longest remaining
+// distance. Every other leg gets a proportional share (master measures live
+// positions before CMD_PARK), so all legs reach MIN_POS at the same moment and
+// the rigid platform cannot skew or stall a driver against the floor mount.
+#define PARK_SYNC_SPEED_MM_SEC 10
 
 struct PID_STATE {
   uint8_t version = 1;
@@ -475,6 +498,48 @@ void loop() {
         }
         break;
       case COMMAND::CMD_PARK:
+        {
+          if (estopLatched) {
+            break;
+          }
+          // Synchronized parking: measure live positions, give each leg a slow
+          // speed proportional to its remaining distance -> all legs arrive
+          // at MIN_POS simultaneously. Requires per-axis pccmd.data[t] == 1.
+          bool anyToPark = false;
+          for (int t = 0; t < LINEAR_ACTUATORS; t++) {
+            if (pccmd.data[t] == 1) anyToPark = true;
+          }
+          if (!anyToPark) break;
+
+          // st[] is only refreshed on CMD_GET_STATE — read fresh positions
+          for (int t = 0; t < LINEAR_ACTUATORS; t++) {
+            if (pccmd.data[t] == 1 && !RequestSlaveState(SLAVE_FIRST + t, (uint8_t*)&st[t], STATE_LEN))
+              st[t].mode = MODE::UNKNOWN;
+          }
+
+          int32_t dist[LINEAR_ACTUATORS];
+          int32_t maxDist = 0;
+          for (int t = 0; t < LINEAR_ACTUATORS; t++) {
+            dist[t] = 0;
+            if (pccmd.data[t] == 1 && st[t].mode != MODE::UNKNOWN) {
+              dist[t] = st[t].currentpos - st[t].min;  // distance to MIN_POS
+              if (dist[t] < 0) dist[t] = 0;
+              if (dist[t] > maxDist) maxDist = dist[t];
+            }
+          }
+
+          for (int t = 0; t < LINEAR_ACTUATORS; t++) {
+            if (pccmd.data[t] != 1) continue;
+            uint32_t spd = PARK_SYNC_SPEED_MM_SEC;
+            if (maxDist > 0 && dist[t] > 0) {
+              spd = (uint32_t)((float)PARK_SYNC_SPEED_MM_SEC * (float)dist[t] / (float)maxDist);
+              if (spd < 1) spd = 1;
+            }
+            TransmitCMD(SLAVE_FIRST + t, COMMAND::CMD_SET_SLOW_SPEED, spd);
+            TransmitCMD(SLAVE_FIRST + t, COMMAND::CMD_PARK, 1);
+          }
+        }
+        break;
       case COMMAND::CMD_SET_SPEED:
       case COMMAND::CMD_SET_SLOW_SPEED:
       case COMMAND::CMD_SET_ACCEL:
@@ -566,19 +631,23 @@ const uint8_t limiterPinNC = PA7;
 volatile uint32_t accel = 25000;  // Acceleration limit in mm/s^2
 #define STEPS_CONTROL_DIST STEPS_PER_REVOLUTIONS / 4
 
+// Hard timeout for blocking wait loops (homing pull-off, centering, parking).
+// At homing speed 10 mm/s 20 s covers 200 mm — a missed pulse can no longer hang the loop forever.
+#define BLOCKING_WAIT_TIMEOUT_MS 20000UL
+
 //!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 //ADJUST VALUES BELOW BASED ON YOUR BALLSCREW SPECIFICATIONS
 
 #ifdef SFU1610
 const float MM_PER_REV = 10.0f;
-const float MAX_REVOLUTIONS = 9.0f;
-const int32_t STEPS_PER_REVOLUTIONS = 1000;
-const int32_t SAFE_DIST_IN_STEPS = STEPS_PER_REVOLUTIONS / 4;
+const float MAX_REVOLUTIONS = 9.0f;  // 90 mm stroke (from stop to stop)
+const int32_t STEPS_PER_REVOLUTIONS = 1000;  // command pulses per revolution 
+const int32_t SAFE_DIST_IN_STEPS = STEPS_PER_REVOLUTIONS / 2;  // 5 mm: pull-off distance == safe distance, so MAX_POS matches the switch point exactly
 #define MAX_SPEED_MM_SEC 400
 #else
 const float MM_PER_REV = 5.0f;
-const float MAX_REVOLUTIONS = 17.5f;
-const int32_t STEPS_PER_REVOLUTIONS = 1000;
+const float MAX_REVOLUTIONS = 18f;
+const int32_t STEPS_PER_REVOLUTIONS = 2000;
 const int32_t SAFE_DIST_IN_STEPS = STEPS_PER_REVOLUTIONS / 2;
 #define MAX_SPEED_MM_SEC 120
 #endif
@@ -621,6 +690,12 @@ volatile int32_t currentPos = 0;
 volatile uint8_t currentDir = LOW;
 
 volatile bool LimitChanged = true;
+
+// Debounce for the limit switch: the ISR only records the event; the main
+// loop accepts the new level after the bounce window has passed.
+#define LIMIT_DEBOUNCE_MS 20
+volatile uint8_t pendingLimitState = HIGH;
+volatile uint32_t limitEventMs = 0;
 
 // Unparking: stores CMD_MOVE target while returning from parked position
 volatile int32_t pendingMoveTarget = 0;
@@ -750,19 +825,32 @@ inline uint32_t delayToFreq(uint32_t delayUs) {
   return 1000000 / (delayUs + MIN_PULSE_DELAY);
 }
 
+// Count a half-emitted step pulse: the drive has already seen the rising edge
+// and WILL step, so the firmware must count it too, in the direction it was
+// emitted. Prevents position drift vs the servo encoder on abrupt stops.
+inline void countPendingPulse() {
+  if (!stepPinState) return;
+  if (currentDir == HIGH) {
+    currentPos++;
+  } else {
+    currentPos--;
+  }
+  stepPinState = false;
+}
+
 // ========== TIMER ISR - GENERATES STEP PULSES ==========
 void timerISR() {
   if (!steppingEnabled || currentPos == targetPos) {
+    countPendingPulse();  // FIX: the aborted half-pulse was emitted to the drive
     steppingEnabled = false;
     GPIOA->regs->BSRR = (1 << (STEP_PIN_BIT + 16));
-    stepPinState = false;
     return;
   }
 
   if (limitSwitchState == HIGH && currentDir == HOME_DIRECTION) {
+    countPendingPulse();  // FIX: the aborted half-pulse was emitted to the drive
     steppingEnabled = false;
     GPIOA->regs->BSRR = (1 << (STEP_PIN_BIT + 16));
-    stepPinState = false;
     return;
   }
 
@@ -805,6 +893,13 @@ void setStepFrequency(uint32_t freqHz) {
   if (freqHz < 600) freqHz = 600;
   if (freqHz > 40000) freqHz = 40000;
 
+  // FIX: skip redundant ARR reloads — re-writing the period every loop iteration
+  // (READY calls this with a ramping frequency) is wasteful and each reload
+  // is a potential timing glitch if it lands mid-period.
+  if (freqHz == currentFrequency) {
+    return;
+  }
+
   currentFrequency = freqHz;
 
   // Timer frequency must be double the step frequency for toggle logic
@@ -828,8 +923,8 @@ void startStepping(uint8_t dir) {
   if (currentDir != dir) {
     // Direction change - add delay
     steppingEnabled = false;
+    countPendingPulse();  // FIX: the aborted half-pulse was emitted in the OLD direction
     GPIOA->regs->BSRR = (1 << (STEP_PIN_BIT + 16));  // Ensure STEP is LOW
-    stepPinState = false;
     delayMicroseconds(MIN_REVERSE_DELAY);
 
     // Set direction pin using direct GPIO
@@ -849,16 +944,17 @@ void startStepping(uint8_t dir) {
 
 // ========== STOP STEPPING ==========
 void stopStepping() {
+  countPendingPulse();  // FIX: the aborted half-pulse was emitted to the drive
   steppingEnabled = false;
   GPIOA->regs->BSRR = (1 << (STEP_PIN_BIT + 16));
-  stepPinState = false;
   limitedFrequencyHz = 0.0f;
   frequencyLimiterLastMs = millis();
 }
 
-// Limit switch event
+// Limit switch event: record only, debounce in the main loop
 void OnLimitSwitch() {
-  limitSwitchState = digitalRead(limiterPinNO);
+  pendingLimitState = digitalRead(limiterPinNO);
+  limitEventMs = millis();
   LimitChanged = true;
 }
 
@@ -953,6 +1049,8 @@ void receiveEvent(int size) {
         pid.maxFreq = (float)mmPerSecToFreq(data);
         break;
       case COMMAND::CMD_SET_SLOW_SPEED:
+        // FIX: clamp to >= 1 mm/s — MMPERSEC2DELAY(0) is a division by zero
+        data = clamp(data, (uint32_t)1, (uint32_t)MAX_SPEED_MM_SEC);
         iSlowPulseDelay = MAX(iFastPulseDelay, (int)MMPERSEC2DELAY(data) - MIN_PULSE_DELAY);
         break;
       case COMMAND::CMD_SET_ACCEL:
@@ -1018,6 +1116,7 @@ void setup() {
   targetPos = (MIN_POS + MAX_POS) / 2;
 
   limitSwitchState = digitalRead(limiterPinNO);
+  pendingLimitState = limitSwitchState;
 
   attachInterrupt(limiterPinNO, OnLimitSwitch, CHANGE);
 
@@ -1035,7 +1134,9 @@ void setup() {
 
 // Main function
 void loop() {
-  if (LimitChanged) {
+  // Debounced limit switch handling: accept the new level only after the
+  // bounce window has passed (subsequent edges re-arm the window)
+  if (LimitChanged && (millis() - limitEventMs >= LIMIT_DEBOUNCE_MS)) {
     LimitChanged = false;
     limitSwitchState = digitalRead(limiterPinNO);
     digitalWrite(LED_PIN, !limitSwitchState);
@@ -1056,38 +1157,66 @@ void loop() {
 
           uint32_t homeFreq = delayToFreq(HOMEING_PULSE_DELAY);
           setStepFrequency(homeFreq);
-          startStepping(!HOME_DIRECTION);
 
-          if (HOME_DIRECTION == HIGH) {
-            while (currentPos > targetPos) {
-              // FIX: Check if mode changed (e.g. CMD_DISABLE)
-              if (mode != MODE::HOMEING || !steppingEnabled) {
-                break;
+          // Back off the switch; retry a few times in case of contact bounce
+          // or a sticky switch. Give up with ALARM if it never releases.
+          for (uint8_t attempt = 0; attempt < 3 && limitSwitchState == HIGH; attempt++) {
+            startStepping(!HOME_DIRECTION);
+
+            uint32_t waitStart = millis();
+            if (HOME_DIRECTION == HIGH) {
+              while (currentPos > targetPos) {
+                if (mode != MODE::HOMEING || !steppingEnabled) break;
+                if (millis() - waitStart > BLOCKING_WAIT_TIMEOUT_MS) {
+                  mode = MODE::ALARM;
+                  bHomed = false;
+                  break;
+                }
+                delay(1);
               }
-              delay(1);
-            }
-          } else {
-            while (currentPos < targetPos) {
-              if (mode != MODE::HOMEING || !steppingEnabled) {
-                break;
+            } else {
+              while (currentPos < targetPos) {
+                if (mode != MODE::HOMEING || !steppingEnabled) break;
+                if (millis() - waitStart > BLOCKING_WAIT_TIMEOUT_MS) {
+                  mode = MODE::ALARM;
+                  bHomed = false;
+                  break;
+                }
+                delay(1);
               }
-              delay(1);
             }
+
+            stopStepping();
+
+            // Abort if the mode changed (e.g. CMD_DISABLE / E-stop)
+            if (mode != MODE::HOMEING) {
+              break;
+            }
+
+            limitSwitchState = digitalRead(limiterPinNO);
+
+            if (limitSwitchState != HIGH) {
+              break;  // switch released
+            }
+
+            // Pull off a bit more on the next attempt
+            targetPos = (HOME_DIRECTION == HIGH) ? currentPos - SAFE_DIST_IN_STEPS : currentPos + SAFE_DIST_IN_STEPS;
+            delay(LIMIT_DEBOUNCE_MS);
           }
 
-          // FIX: Abort if mode changed
+          // Abort if the mode changed during pull-off
           if (mode != MODE::HOMEING) {
             stopStepping();
             break;
           }
 
-          if (mode == MODE::ALARM) {
+          // Switch never released — do not trust the reference point
+          if (limitSwitchState == HIGH) {
+            mode = MODE::ALARM;
+            bHomed = false;
             stopStepping();
             break;
           }
-
-          stopStepping();
-          limitSwitchState = digitalRead(limiterPinNO);
 
           currentPos = MAX_POS;
           targetPos = (MIN_POS + MAX_POS) / 2;
@@ -1096,21 +1225,19 @@ void loop() {
           uint8_t centerDir = (targetPos > currentPos) ? HIGH : LOW;
           startStepping(centerDir);
 
+          uint32_t centerStart = millis();
           while (targetPos != currentPos) {
-            // FIX: Check if mode changed
-            if (mode != MODE::HOMEING || !steppingEnabled) {
+            if (mode != MODE::HOMEING || !steppingEnabled) break;
+            if (millis() - centerStart > BLOCKING_WAIT_TIMEOUT_MS) {
+              mode = MODE::ALARM;
+              bHomed = false;
               break;
             }
             delay(1);
           }
 
-          // FIX: Abort if mode changed
+          // Abort if the mode changed
           if (mode != MODE::HOMEING) {
-            stopStepping();
-            break;
-          }
-
-          if (mode == MODE::ALARM) {
             stopStepping();
             break;
           }
@@ -1149,14 +1276,23 @@ void loop() {
       {
         stopStepping();
         targetPos = MIN_POS;
-        uint32_t homeFreq = delayToFreq(HOMEING_PULSE_DELAY);
-        setStepFrequency(homeFreq);
+
+        // FIX: use the per-axis slow speed (master sets proportional speeds for
+        // synchronized parking). Previously all axes parked at homing speed
+        // regardless of remaining distance -> platform skew on a rigid mount.
+        uint32_t parkFreq = delayToFreq(iSlowPulseDelay);
+        setStepFrequency(parkFreq);
 
         uint8_t dir = (targetPos > currentPos) ? HIGH : LOW;
         startStepping(dir);
 
+        uint32_t parkStart = millis();
         while (targetPos != currentPos) {
-          if (mode == MODE::ALARM || !steppingEnabled) {
+          if (mode == MODE::ALARM || !steppingEnabled) break;
+          if (millis() - parkStart > BLOCKING_WAIT_TIMEOUT_MS) {
+            mode = MODE::ALARM;
+            bHomed = false;
+            stopStepping();
             break;
           }
           delay(1);
@@ -1179,14 +1315,21 @@ void loop() {
       {
         int32_t centerPos = (MIN_POS + MAX_POS) / 2;
         targetPos = centerPos;
-        uint32_t homeFreq = delayToFreq(HOMEING_PULSE_DELAY);
-        setStepFrequency(homeFreq);
+
+        // FIX: per-axis slow speed (see PARKING)
+        uint32_t unparkFreq = delayToFreq(iSlowPulseDelay);
+        setStepFrequency(unparkFreq);
 
         uint8_t dir = (targetPos > currentPos) ? HIGH : LOW;
         startStepping(dir);
 
+        uint32_t unparkStart = millis();
         while (targetPos != currentPos) {
-          if (mode == MODE::ALARM || !steppingEnabled) {
+          if (mode == MODE::ALARM || !steppingEnabled) break;
+          if (millis() - unparkStart > BLOCKING_WAIT_TIMEOUT_MS) {
+            mode = MODE::ALARM;
+            bHomed = false;
+            stopStepping();
             break;
           }
           delay(1);
@@ -1194,12 +1337,6 @@ void loop() {
 
         // Abort if mode changed during unparking
         if (mode != MODE::UNPARKING) {
-          stopStepping();
-          break;
-        }
-
-        if (mode == MODE::ALARM) {
-          bHomed = false;
           stopStepping();
           break;
         }
